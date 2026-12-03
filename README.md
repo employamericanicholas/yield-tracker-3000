@@ -8,11 +8,12 @@ See Treasury's [yield curve methodology](https://home.treasury.gov/policy-issues
 ## How it works
 
 - `data/treasury/<year>.csv` are Treasury's own CSV files, unmodified, one per year.
-  The page reads these first because `home.treasury.gov` can take about 20 seconds to respond.
-- After the page loads, it fetches the current year live from treasury.gov
-  and adds any days newer than the saved copy.
+  The page reads only these: Treasury's files don't allow cross-origin reads from a browser.
 - `.github/workflows/refresh-data.yml` re-downloads the current year every weekday evening
   and commits it if anything changed.
+- Since Treasury's December 2026 site rebuild, the files come from
+  `daily-treasury-rate-archives/par-yield-curve-rates-<year>.csv`, which only goes back to 2024.
+  The 1990–2023 files here were downloaded before the rebuild and don't change.
 
 ## Features
 
@@ -33,7 +34,7 @@ python -m http.server 8000
 ## Refresh the data by hand
 
 ```sh
-python scripts/fetch_treasury.py            # every year since 1990
+python scripts/fetch_treasury.py            # every year Treasury still serves (2024 on)
 python scripts/fetch_treasury.py --recent   # just the current year
 ```
 

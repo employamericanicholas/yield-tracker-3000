@@ -2,11 +2,14 @@
 
 Saves Treasury's CSV for each calendar year, unmodified, to data/treasury/<year>.csv
 and writes data/treasury/manifest.json listing the years and when they were fetched.
-The site reads these files first because the Treasury endpoint can take ~20s to answer.
 
-    python scripts/fetch_treasury.py              # every year, 1990 to today
+Treasury's December 2026 site rebuild retired the old daily-treasury-rates.csv endpoint.
+The files now live at daily-treasury-rate-archives/par-yield-curve-rates-<year>.csv, which
+only covers ARCHIVE_FIRST_YEAR onward, so earlier years are kept as already saved here.
+
+    python scripts/fetch_treasury.py              # every year Treasury still serves
     python scripts/fetch_treasury.py --recent     # current year (and last year in January)
-    python scripts/fetch_treasury.py 2008 2020    # specific years
+    python scripts/fetch_treasury.py 2024 2025    # specific years
 """
 
 import argparse
@@ -17,19 +20,20 @@ import json
 import pathlib
 import sys
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-FIRST_YEAR = 1990
+ARCHIVE_FIRST_YEAR = 2024  # earliest year in Treasury's new archive
 URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
-    "daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve"
-    "&field_tdr_date_value={year}&page&_format=csv"
+    "daily-treasury-rate-archives/par-yield-curve-rates-{year}.csv"
 )
 OUT = pathlib.Path(__file__).resolve().parent.parent / "data" / "treasury"
 
 
 def fetch(year: int, attempts: int = 4) -> str:
+    """Treasury's CSV for `year`; "" if the current year has no file yet (early January)."""
     req = urllib.request.Request(URL.format(year=year), headers={"User-Agent": "YieldTracker3000"})
     for i in range(attempts):
         try:
@@ -38,8 +42,10 @@ def fetch(year: int, attempts: int = 4) -> str:
             validate(year, text)
             return text
         except Exception as e:  # network errors and malformed responses both retry
+            if isinstance(e, urllib.error.HTTPError) and e.code == 404 and year == dt.date.today().year:
+                return ""
             if i == attempts - 1:
-                raise RuntimeError(f"{year}: {e}") from e
+                raise RuntimeError(f"{year}: {e} at {req.full_url}") from e
             time.sleep(5 * (i + 1))
 
 
@@ -63,10 +69,14 @@ def main() -> int:
     today = dt.date.today()
     if args.years:
         years = args.years
+        too_old = [y for y in years if y < ARCHIVE_FIRST_YEAR]
+        if too_old:
+            p.error(f"Treasury's archive starts in {ARCHIVE_FIRST_YEAR}; "
+                    f"keep the saved files for {', '.join(map(str, too_old))}")
     elif args.recent:
         years = [today.year] + ([today.year - 1] if today.month == 1 else [])
     else:
-        years = list(range(FIRST_YEAR, today.year + 1))
+        years = list(range(ARCHIVE_FIRST_YEAR, today.year + 1))
 
     OUT.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=8) as pool:

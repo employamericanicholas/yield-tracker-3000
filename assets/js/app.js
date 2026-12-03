@@ -1,16 +1,16 @@
 /* Yield Tracker 3000
-   Reads Treasury's Daily Par Yield Curve CSVs (one file per year). The saved
-   copies in data/treasury/ load first because home.treasury.gov can take ~20s
-   to answer; the current year is then re-checked live against treasury.gov,
-   which allows cross-origin reads. */
+   Reads Treasury's Daily Par Yield Curve CSVs (one file per year) from the
+   copies saved in data/treasury/, which a GitHub Action refreshes every weekday
+   evening. Treasury's files can't be read from the browser directly: they don't
+   allow cross-origin reads. */
 (() => {
   "use strict";
 
   const FIRST_YEAR = 1990;
-  const LIVE_TIMEOUT_MS = 60000;
+  const ARCHIVE_FIRST_YEAR = 2024;  // earliest year in Treasury's download archive
   const TREASURY_CSV = y =>
-    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/" +
-    `${y}/all?type=daily_treasury_yield_curve&field_tdr_date_value=${y}&page&_format=csv`;
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/" +
+    `daily-treasury-rate-archives/par-yield-curve-rates-${y}.csv`;
   const TREASURY_PAGE = y =>
     "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView" +
     `?type=daily_treasury_yield_curve&field_tdr_date_value=${y}`;
@@ -38,9 +38,6 @@
   const state = {
     latestYear: new Date().getFullYear(),
     snapshotFetchedAt: null,
-    live: "pending",          // pending | ok | failed
-    liveCheckedAt: null,
-    liveNewDays: 0,
     followLatest: true,       // false once the reader picks a date
     main: null,               // { date, points }
     compare: null,
@@ -130,14 +127,10 @@
     }
   }
 
-  const fetchLive = y => fetchText(TREASURY_CSV(y), LIVE_TIMEOUT_MS).then(t => parseCsv(t, y));
-
   const yearCache = new Map();  // year -> Promise<rows>
   function loadYear(y) {
     if (!yearCache.has(y)) {
-      const p = fetchText(SNAPSHOT(y))
-        .then(t => parseCsv(t, y))
-        .catch(() => fetchLive(y));
+      const p = fetchText(SNAPSHOT(y)).then(t => parseCsv(t, y));
       p.catch(() => yearCache.delete(y));
       yearCache.set(y, p);
     }
@@ -162,7 +155,7 @@
     try {
       rows = await loadYear(y);
     } catch {
-      el.sub.textContent = `Could not load ${y} from the saved copy or from treasury.gov. Try again later.`;
+      el.sub.textContent = `Could not load ${y}. Try again later.`;
       return;
     }
     if (token !== state.token) return;
@@ -260,7 +253,8 @@
   function updateSourceLinks(y) {
     el.srcPage.href = TREASURY_PAGE(y);
     el.ledeSrc.href = TREASURY_PAGE(y);
-    el.srcCsv.href = TREASURY_CSV(y);
+    // Treasury's archive starts in 2024; for earlier years link our saved, unmodified copy
+    el.srcCsv.href = y >= ARCHIVE_FIRST_YEAR ? TREASURY_CSV(y) : SNAPSHOT(y);
     el.srcCsv.textContent = `download ${y} as CSV`;
   }
 
@@ -523,42 +517,10 @@
     const parts = [];
     if (latest) parts.push(`Data runs from January 2, 1990 through ${fmtLong(latest)}.`);
     const saved = state.snapshotFetchedAt
-      ? `the copy of Treasury's files saved ${new Date(state.snapshotFetchedAt).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}`
-      : "the saved copy of Treasury's files";
-    if (state.live === "pending") parts.push(`Showing ${saved} while checking treasury.gov for newer data…`);
-    else if (state.live === "ok") {
-      const at = state.liveCheckedAt.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
-      parts.push(state.liveNewDays
-        ? `Checked treasury.gov at ${at} and added ${state.liveNewDays} newer day${state.liveNewDays > 1 ? "s" : ""}.`
-        : `Checked treasury.gov at ${at}: up to date.`);
-    } else parts.push(`treasury.gov did not respond, so this is ${saved}.`);
+      ? ` on ${new Date(state.snapshotFetchedAt).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}`
+      : "";
+    parts.push(`Last copied from treasury.gov${saved}; updated each weekday evening after Treasury posts the day's rates.`);
     el.status.textContent = parts.join(" ");
-  }
-
-  /* ---------- live refresh of the current year ---------- */
-  async function refreshLive() {
-    const y = new Date().getFullYear();
-    try {
-      const live = await fetchLive(y);
-      let saved = [];
-      try { saved = await loadYear(y); } catch { /* new year, nothing saved yet */ }
-      state.live = "ok";
-      state.liveCheckedAt = new Date();
-      const lastSaved = saved.length ? saved[saved.length - 1].date : "";
-      state.liveNewDays = live.filter(r => r.date > lastSaved).length;
-      if (live.length && (live.length !== saved.length || state.liveNewDays)) {
-        yearCache.set(y, Promise.resolve(live));
-        if (y > state.latestYear) { state.latestYear = y; fillYearSelect(); }
-        if (state.shownYear === y) state.shownYear = null;  // rebuild the date list
-        if (state.followLatest) return selectDate(live[live.length - 1].date, { follow: true });
-        if (state.main && yearOf(state.main.date) === y) fillDateSelect(y, live);
-        el.date.value = state.main.date;
-        el.year.value = String(yearOf(state.main.date));
-      }
-    } catch {
-      state.live = "failed";
-    }
-    if (state.main) { renderStatus(); updateStepButtons(); }
   }
 
   /* ---------- wiring ---------- */
@@ -622,7 +584,6 @@
       if (d) await selectDate(d, { follow: true });
       else el.sub.textContent = "Could not load Treasury data. Try again later.";
     }
-    refreshLive();
   }
 
   init();
