@@ -1,20 +1,14 @@
 /* Yield Tracker 3000
-   Reads Treasury's Daily Par Yield Curve CSVs (one file per year) from the
-   copies saved in data/treasury/, which a GitHub Action refreshes every weekday
-   evening. Treasury's files can't be read from the browser directly: they don't
-   allow cross-origin reads. */
+   Two curves, switched in the masthead:
+   - Treasury: Treasury's Daily Par Yield Curve CSVs (one file per year), read
+     from the copies saved in data/treasury/, which a GitHub Action refreshes
+     every weekday evening. Treasury's files can't be read from the browser
+     directly: they don't allow cross-origin reads.
+   - SOFR: the New York Fed's overnight SOFR with its 30-, 90- and 180-day
+     averages. The copy saved in data/sofr/ loads alongside the last 60 days
+     read live from the New York Fed's API, which allows cross-origin reads. */
 (() => {
   "use strict";
-
-  const FIRST_YEAR = 1990;
-  const ARCHIVE_FIRST_YEAR = 2024;  // earliest year in Treasury's download archive
-  const TREASURY_CSV = y =>
-    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/" +
-    `daily-treasury-rate-archives/par-yield-curve-rates-${y}.csv`;
-  const TREASURY_PAGE = y =>
-    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView" +
-    `?type=daily_treasury_yield_curve&field_tdr_date_value=${y}`;
-  const SNAPSHOT = y => `./data/treasury/${y}.csv`;
 
   const COMPARE = {
     "1w": { days: -7 },
@@ -22,8 +16,7 @@
     "1y": { months: -12 },
     "5y": { months: -60 },
   };
-  // maturities kept when the even axis is too narrow to label all of them
-  const KEY_TENORS = new Set([1, 3, 6, 12, 24, 60, 120, 360]);
+  const LIVE_TIMEOUT_MS = 15000;
 
   const $ = id => document.getElementById(id);
   const el = {
@@ -31,15 +24,17 @@
     prev: $("prev-day"), next: $("next-day"), latest: $("latest-btn"),
     svg: $("chart-svg"), chart: $("chart"), tooltip: $("tooltip"),
     title: $("chart-title"), sub: $("chart-sub"), legend: $("legend"),
-    tiles: $("tiles"), table: $("yields-table"), status: $("data-status"),
+    tiles: $("tiles"), table: $("yields-table"), tableTitle: $("table-title"),
+    status: $("data-status"), spacingLabel: $("spacing-label"),
     srcPage: $("src-textview"), srcCsv: $("src-csv"), ledeSrc: $("lede-source"),
+    srcSofrCsv: $("src-sofr-csv"), srcSofraiCsv: $("src-sofrai-csv"),
   };
 
   const state = {
+    curve: "treasury",        // key into CURVES
     latestYear: new Date().getFullYear(),
-    snapshotFetchedAt: null,
     followLatest: true,       // false once the reader picks a date
-    main: null,               // { date, points }
+    main: null,               // { date, points, ... }
     compare: null,
     compareKey: "",
     scale: "even",
@@ -53,7 +48,10 @@
   const fmtLong = s => fmt(s, { weekday: "long", year: "numeric", month: "long", day: "numeric" });
   const fmtShort = s => fmt(s, { month: "short", day: "numeric", year: "numeric" });
   const fmtOption = s => fmt(s, { weekday: "short", month: "short", day: "numeric" });
+  const fmtSaved = iso => new Date(iso).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+  const fmtClock = d => d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
   const yearOf = s => +s.slice(0, 4);
+  const localIso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
   function shiftDate(s, { days = 0, months = 0 }) {
     const d = asDate(s);
@@ -75,22 +73,47 @@
     return `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n)} bp`;
   };
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const yieldAt = (row, months) => row && (row.points.find(p => p.t.months === months) || {}).y;
+  const spread = (row, a, b) => {
+    const x = yieldAt(row, a), y = yieldAt(row, b);
+    return x === undefined || y === undefined ? undefined : x - y;
+  };
 
-  /* ---------- Treasury CSV ---------- */
+  /* ---------- fetching ---------- */
+  async function fetchText(url, timeoutMs) {
+    const ctrl = new AbortController();
+    const timer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
+    try {
+      const r = await fetch(url, { signal: ctrl.signal, cache: "no-cache" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return await r.text();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const fetchJson = (url, timeoutMs) => fetchText(url, timeoutMs).then(JSON.parse);
+
+  /* ---------- Treasury ---------- */
+  const ARCHIVE_FIRST_YEAR = 2024;  // earliest year in Treasury's download archive
+  const TREASURY_CSV = y =>
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/" +
+    `daily-treasury-rate-archives/par-yield-curve-rates-${y}.csv`;
+  const TREASURY_PAGE = y =>
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView" +
+    `?type=daily_treasury_yield_curve&field_tdr_date_value=${y}`;
+  const TREASURY_SNAPSHOT = y => `./data/treasury/${y}.csv`;
+
   // Headers look like "1 Mo", "1.5 Month", "10 Yr"; columns vary by year.
   function parseTenor(h) {
     const m = /^([\d.]+)\s*(mo|month|months|yr|year|years)$/i.exec(h.replace(/"/g, "").trim());
     if (!m) return null;
     const n = parseFloat(m[1]);
     const years = /^y/i.test(m[2]);
-    return {
-      months: years ? n * 12 : n,
-      short: `${n}${years ? "Y" : "M"}`,
-      long: `${n}-${years ? "year" : "month"}`,
-    };
+    const long = `${n}-${years ? "year" : "month"}`;
+    return { months: years ? n * 12 : n, short: `${n}${years ? "Y" : "M"}`, long, title: `${long} Treasury` };
   }
 
-  function parseCsv(text, year) {
+  function parseTreasuryCsv(text, year) {
     const lines = text.replace(/^﻿/, "").trim().split(/\r?\n/);
     const header = lines[0].split(",").map(s => s.replace(/"/g, "").trim());
     if (header[0] !== "Date" || !header.includes("10 Yr")) throw new Error("not a Treasury yield curve CSV");
@@ -115,31 +138,184 @@
     return rows.sort((a, b) => (a.date < b.date ? -1 : 1));
   }
 
-  async function fetchText(url, timeoutMs) {
-    const ctrl = new AbortController();
-    const timer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
-    try {
-      const r = await fetch(url, { signal: ctrl.signal, cache: "no-cache" });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return await r.text();
-    } finally {
-      clearTimeout(timer);
+  const treasury = { savedAt: null, manifest: null };
+  function treasuryManifest() {
+    if (!treasury.manifest) {
+      treasury.manifest = fetchJson("./data/treasury/manifest.json")
+        .then(man => {
+          treasury.savedAt = man.fetched_at;
+          return man.years && man.years.length ? Math.max(...man.years) : new Date().getFullYear();
+        })
+        .catch(() => new Date().getFullYear());  // fall back to the calendar year
     }
+    return treasury.manifest;
   }
 
-  const yearCache = new Map();  // year -> Promise<rows>
-  function loadYear(y) {
-    if (!yearCache.has(y)) {
-      const p = fetchText(SNAPSHOT(y)).then(t => parseCsv(t, y));
-      p.catch(() => yearCache.delete(y));
-      yearCache.set(y, p);
-    }
-    return yearCache.get(y);
+  /* ---------- SOFR ---------- */
+  const NYFED_API = "https://markets.newyorkfed.org/api/rates/secured";
+  const NYFED_SEARCH = (kind, start, end, ext = "json") =>
+    `${NYFED_API}/${kind}/search.${ext}?startDate=${start}&endDate=${end}`;
+  const SOFR_FIRST_DATE = "2018-04-02";
+
+  const sofrTenor = (days, short, long, title) => ({ months: days * 12 / 365.25, short, long, title });
+  const SOFR_TENORS = {
+    on: sofrTenor(1, "O/N", "Overnight", "Overnight SOFR"),
+    d30: sofrTenor(30, "30D", "30-day average", "30-day SOFR average"),
+    d90: sofrTenor(90, "90D", "90-day average", "90-day SOFR average"),
+    d180: sofrTenor(180, "180D", "180-day average", "180-day SOFR average"),
+  };
+
+  function mergeByDate(saved, live) {
+    const m = new Map(saved.map(r => [r.effectiveDate, r]));
+    for (const r of live) m.set(r.effectiveDate, r);
+    return [...m.values()].sort((a, b) => (a.effectiveDate < b.effectiveDate ? -1 : 1));
   }
 
-  // Latest trading day on or before `date`, looking back into earlier years if needed.
+  // Pair each day's SOFR with the averages published alongside it: those dated the
+  // next business day (the next SOFR date), which compound SOFR through that day.
+  function pairSofr(sofr, avgs) {
+    const rows = [];
+    let j = 0;
+    sofr.forEach((s, i) => {
+      const d = s.effectiveDate;
+      while (j < avgs.length && avgs[j].effectiveDate <= d) j++;
+      const a = avgs[j];
+      if (!a || !Number.isFinite(s.percentRate)) return;
+      const next = sofr[i + 1];
+      // the newest day has no next SOFR date yet: allow a long weekend's gap
+      if (next ? a.effectiveDate !== next.effectiveDate : asDate(a.effectiveDate) - asDate(d) > 4 * 864e5) return;
+      const points = [{ t: SOFR_TENORS.on, y: s.percentRate }];
+      if (Number.isFinite(a.average30day)) points.push({ t: SOFR_TENORS.d30, y: a.average30day });
+      if (Number.isFinite(a.average90day)) points.push({ t: SOFR_TENORS.d90, y: a.average90day });
+      if (Number.isFinite(a.average180day)) points.push({ t: SOFR_TENORS.d180, y: a.average180day });
+      if (points.length > 1) rows.push({ date: d, published: a.effectiveDate, volume: s.volumeInBillions, points });
+    });
+    return rows;
+  }
+
+  const sofr = { rows: null, live: null, checkedAt: null, savedAt: null };
+  async function loadSofr() {
+    const end = localIso(new Date(Date.now() + 864e5));
+    const nyfed = (kind, start) => fetchJson(NYFED_SEARCH(kind, start, end), LIVE_TIMEOUT_MS).then(j => j.refRates);
+    const recent = shiftDate(end, { days: -60 });
+    const [snapS, snapA, man, liveS, liveA] = await Promise.allSettled([
+      fetchJson("./data/sofr/sofr.json"), fetchJson("./data/sofr/sofr-averages.json"),
+      fetchJson("./data/sofr/manifest.json"), nyfed("sofr", recent), nyfed("sofrai", recent),
+    ]);
+    if (man.status === "fulfilled") sofr.savedAt = man.value.fetched_at;
+    let s, a, live = liveS.status === "fulfilled" && liveA.status === "fulfilled";
+    if (snapS.status === "fulfilled" && snapA.status === "fulfilled") {
+      [s, a] = [snapS.value, snapA.value];
+      if (live) [s, a] = [mergeByDate(s, liveS.value), mergeByDate(a, liveA.value)];
+    } else {
+      // no saved copy: read the whole history live
+      [s, a] = await Promise.all([nyfed("sofr", SOFR_FIRST_DATE), nyfed("sofrai", SOFR_FIRST_DATE)]);
+      live = true;
+    }
+    sofr.live = live ? "ok" : "failed";
+    sofr.checkedAt = new Date();
+    const rows = pairSofr(mergeByDate([], s), mergeByDate([], a));
+    if (!rows.length) throw new Error("no SOFR data");
+    return rows;
+  }
+  function sofrRows() {
+    if (!sofr.rows) {
+      sofr.rows = loadSofr();
+      sofr.rows.catch(() => { sofr.rows = null; });
+    }
+    return sofr.rows;
+  }
+
+  /* ---------- the two curves ---------- */
+  const CURVES = {
+    treasury: {
+      label: "Treasury",
+      name: "Treasury par yield curve",
+      firstYear: 1990,
+      startNote: "Treasury's series starts January 2, 1990.",
+      units: "Percent, bond-equivalent basis.",
+      spacingLabel: "Maturity spacing",
+      tableTitle: "Yields by maturity",
+      rowHead: "Maturity",
+      yTitle: "Yield (percent)",
+      evenTitle: "Maturity (M = months, Y = years)",
+      timeTitle: "Years to maturity (drawn to scale)",
+      timeMax: 360,
+      timeTicks: [0, 5, 10, 15, 20, 25, 30].map(yr => ({ months: yr * 12, label: yr ? `${yr}Y` : "0" })),
+      // maturities kept when the even axis is too narrow to label all of them
+      keyTenors: new Set([1, 3, 6, 12, 24, 60, 120, 360]),
+      latestYear: treasuryManifest,
+      loadYear: y => fetchText(TREASURY_SNAPSHOT(y)).then(t => parseTreasuryCsv(t, y)),
+      sub: m => `${fmtLong(m.date)}.`,
+      tiles: [
+        { label: "10-year yield", get: r => yieldAt(r, 120), show: pct, note: "Yield" },
+        { label: "10-year minus 2-year", get: r => spread(r, 120, 24), show: bp, note: "Spread, basis points", flag: v => v < 0 },
+        { label: "10-year minus 3-month", get: r => spread(r, 120, 3), show: bp, note: "Spread, basis points", flag: v => v < 0 },
+      ],
+      status() {
+        const saved = treasury.savedAt ? ` on ${fmtSaved(treasury.savedAt)}` : "";
+        return `Last copied from treasury.gov${saved}; updated each weekday evening after Treasury posts the day's rates.`;
+      },
+      links(y) {
+        el.srcPage.href = TREASURY_PAGE(y);
+        el.ledeSrc.href = TREASURY_PAGE(y);
+        // Treasury's archive starts in 2024; for earlier years link our saved, unmodified copy
+        el.srcCsv.href = y >= ARCHIVE_FIRST_YEAR ? TREASURY_CSV(y) : TREASURY_SNAPSHOT(y);
+        el.srcCsv.textContent = `download ${y} as CSV`;
+      },
+    },
+    sofr: {
+      label: "SOFR",
+      name: "SOFR and SOFR averages",
+      firstYear: 2020,
+      startNote: "the SOFR averages begin in March 2020.",
+      units: "Percent, annualized. The averages are of past rates, not forecasts.",
+      spacingLabel: "Period spacing",
+      tableTitle: "Rates by averaging period",
+      rowHead: "Rate",
+      yTitle: "Rate (percent)",
+      evenTitle: "Averaging period (O/N = overnight, D = days)",
+      timeTitle: "Days averaged (drawn to scale)",
+      timeMax: 180 * 12 / 365.25,
+      timeTicks: [0, 30, 60, 90, 120, 150, 180].map(d => ({ months: d * 12 / 365.25, label: d ? `${d}D` : "0" })),
+      keyTenors: null,
+      latestYear: () => sofrRows().then(rows => yearOf(rows[rows.length - 1].date)),
+      loadYear: y => sofrRows().then(rows => rows.filter(r => yearOf(r.date) === y)),
+      sub: m => `Overnight SOFR for ${fmtLong(m.date)}, with the 30-, 90- and 180-day averages published alongside it on ${fmtLong(m.published)}.`,
+      tiles: [
+        { label: "Overnight SOFR", get: r => yieldAt(r, SOFR_TENORS.on.months), show: pct, note: "Rate" },
+        { label: "180-day average", get: r => yieldAt(r, SOFR_TENORS.d180.months), show: pct, note: "Compounded over the past 180 days" },
+        { label: "Trading volume", get: r => r.volume, show: v => `$${Math.round(v).toLocaleString("en-US")} billion`, note: "Repo trades behind the rate" },
+      ],
+      status() {
+        const saved = sofr.savedAt ? `the copy saved on ${fmtSaved(sofr.savedAt)}` : "the saved copy";
+        return sofr.live === "ok"
+          ? `Read from the New York Fed at ${fmtClock(sofr.checkedAt)}. SOFR for each business day is published about 8 a.m. ET the next business day.`
+          : `The New York Fed did not respond, so this is ${saved}.`;
+      },
+      links(y) {
+        const end = `${y}-12-31`;
+        el.srcSofrCsv.href = NYFED_SEARCH("sofr", `${y}-01-01`, end, "csv");
+        el.srcSofraiCsv.href = NYFED_SEARCH("sofrai", `${y}-01-01`, end, "csv");
+      },
+    },
+  };
+  const cur = () => CURVES[state.curve];
+
+  const yearCache = new Map();  // "curve:year" -> Promise<rows>
+  function loadYear(y, curve = state.curve) {
+    const key = `${curve}:${y}`;
+    if (!yearCache.has(key)) {
+      const p = CURVES[curve].loadYear(y);
+      p.catch(() => yearCache.delete(key));
+      yearCache.set(key, p);
+    }
+    return yearCache.get(key);
+  }
+
+  // Latest trading day on or before `date`, looking back into the year before if needed.
   async function findOnOrBefore(date) {
-    for (let y = yearOf(date); y >= FIRST_YEAR && y >= yearOf(date) - 1; y--) {
+    for (let y = yearOf(date); y >= cur().firstYear && y >= yearOf(date) - 1; y--) {
       let rows;
       try { rows = await loadYear(y); } catch { continue; }
       for (let i = rows.length - 1; i >= 0; i--) if (rows[i].date <= date) return rows[i];
@@ -150,12 +326,12 @@
   /* ---------- selection ---------- */
   async function selectDate(date, { follow = false } = {}) {
     const token = ++state.token;
-    const y = Math.min(Math.max(yearOf(date), FIRST_YEAR), state.latestYear);
+    const y = Math.min(Math.max(yearOf(date), cur().firstYear), state.latestYear);
     let rows;
     try {
       rows = await loadYear(y);
     } catch {
-      el.sub.textContent = `Could not load ${y}. Try again later.`;
+      if (token === state.token) el.sub.textContent = `Could not load ${cur().label} data for ${y}. Try again later.`;
       return;
     }
     if (token !== state.token) return;
@@ -169,7 +345,7 @@
     fillDateSelect(y, rows);
     el.date.value = row.date;
     el.year.value = String(y);
-    updateSourceLinks(y);
+    cur().links(y);
     await updateCompare(token);
     if (token !== state.token) return;
     render();
@@ -194,7 +370,7 @@
 
   function fillYearSelect() {
     let html = "";
-    for (let y = state.latestYear; y >= FIRST_YEAR; y--) html += `<option value="${y}">${y}</option>`;
+    for (let y = state.latestYear; y >= cur().firstYear; y--) html += `<option value="${y}">${y}</option>`;
     el.year.innerHTML = html;
   }
 
@@ -205,7 +381,7 @@
     const i = rows.findIndex(r => r.date === state.main.date);
     if (rows[i + dir]) return selectDate(rows[i + dir].date);
     const ny = y + dir;
-    if (ny < FIRST_YEAR || ny > state.latestYear) return;
+    if (ny < cur().firstYear || ny > state.latestYear) return;
     const other = await loadYear(ny);
     if (other.length) selectDate(dir < 0 ? other[other.length - 1].date : other[0].date);
   }
@@ -220,21 +396,66 @@
     return null;
   }
 
+  async function firstDate() {
+    try {
+      const rows = await loadYear(cur().firstYear);
+      return rows.length ? rows[0].date : null;
+    } catch { return null; }
+  }
+
   async function updateStepButtons() {
     if (!state.main) return;
-    const rows = await loadYear(yearOf(state.main.date));
-    const i = rows.findIndex(r => r.date === state.main.date);
-    const latest = await latestDate();
-    el.prev.disabled = yearOf(state.main.date) === FIRST_YEAR && i === 0;
+    const [first, latest] = await Promise.all([firstDate(), latestDate()]);
+    if (!state.main) return;
+    el.prev.disabled = state.main.date === first;
     el.next.disabled = state.main.date === latest;
     el.latest.disabled = state.main.date === latest;
   }
 
-  /* ---------- URL hash: #date=2026-10-22&compare=1y&scale=time ---------- */
+  /* ---------- switching curves ---------- */
+  async function setCurve(curve, { date = null, follow = !date } = {}) {
+    state.curve = CURVES[curve] ? curve : "treasury";
+    const token = ++state.token;
+    const c = cur();
+    state.main = state.compare = null;
+    state.shownYear = null;
+    document.querySelectorAll("[data-curve]").forEach(b => b.setAttribute("aria-checked", String(b.dataset.curve === state.curve)));
+    document.querySelectorAll("[data-curve-block]").forEach(b => { b.hidden = b.dataset.curveBlock !== state.curve; });
+    el.spacingLabel.textContent = c.spacingLabel;
+    el.tableTitle.textContent = c.tableTitle;
+    el.title.textContent = c.name;
+    el.sub.textContent = `Loading ${c.label} data…`;
+    el.tiles.innerHTML = el.table.innerHTML = el.status.textContent = "";
+    el.legend.hidden = true;
+    el.svg.innerHTML = "";
+    el.tooltip.hidden = true;
+
+    let latestYear;
+    try {
+      latestYear = await c.latestYear();
+    } catch {
+      if (token === state.token) el.sub.textContent = `Could not load ${c.label} data. Try again later.`;
+      return;
+    }
+    if (token !== state.token) return;
+    state.latestYear = latestYear;
+    fillYearSelect();
+    if (follow || !date) {
+      const d = await latestDate();
+      if (token !== state.token) return;
+      if (d) await selectDate(d, { follow: true });
+      else el.sub.textContent = `Could not load ${c.label} data. Try again later.`;
+    } else {
+      await selectDate(date);
+    }
+  }
+
+  /* ---------- URL hash: #curve=sofr&date=2026-10-22&compare=1y&scale=time ---------- */
   function readHash() {
     const p = new URLSearchParams(location.hash.slice(1));
     const date = /^\d{4}-\d{2}-\d{2}$/.test(p.get("date") || "") ? p.get("date") : null;
     return {
+      curve: CURVES[p.get("curve")] ? p.get("curve") : "treasury",
       date,
       compare: COMPARE[p.get("compare")] ? p.get("compare") : "",
       scale: p.get("scale") === "time" ? "time" : "even",
@@ -243,19 +464,12 @@
 
   function writeHash() {
     const p = new URLSearchParams();
+    if (state.curve !== "treasury") p.set("curve", state.curve);
     if (!state.followLatest && state.main) p.set("date", state.main.date);
     if (state.compareKey) p.set("compare", state.compareKey);
     if (state.scale !== "even") p.set("scale", state.scale);
     const h = p.toString();
     history.replaceState(null, "", h ? `#${h}` : location.pathname + location.search);
-  }
-
-  function updateSourceLinks(y) {
-    el.srcPage.href = TREASURY_PAGE(y);
-    el.ledeSrc.href = TREASURY_PAGE(y);
-    // Treasury's archive starts in 2024; for earlier years link our saved, unmodified copy
-    el.srcCsv.href = y >= ARCHIVE_FIRST_YEAR ? TREASURY_CSV(y) : SNAPSHOT(y);
-    el.srcCsv.textContent = `download ${y} as CSV`;
   }
 
   /* ---------- render ---------- */
@@ -275,12 +489,12 @@
   }
 
   function renderHeader() {
-    const m = state.main, c = state.compare;
-    el.title.textContent = `Treasury par yield curve, ${fmtShort(m.date)}`;
+    const m = state.main, c = state.compare, cv = cur();
+    el.title.textContent = `${cv.name}, ${fmtShort(m.date)}`;
     el.sub.textContent = c
-      ? `${fmtLong(m.date)}, compared with ${fmtLong(c.date)}. Percent, bond-equivalent basis.`
-      : `${fmtLong(m.date)}. Percent, bond-equivalent basis.` +
-        (state.compareKey ? " No earlier curve to compare with: Treasury's series starts January 2, 1990." : "");
+      ? `${fmtLong(m.date)}, compared with ${fmtLong(c.date)}. ${cv.units}`
+      : `${cv.sub(m)} ${cv.units}` +
+        (state.compareKey ? ` No earlier curve to compare with: ${cv.startNote}` : "");
     el.legend.hidden = !c;
     if (c) {
       el.legend.innerHTML = series().map(s =>
@@ -315,6 +529,7 @@
     const svg = el.svg;
     const W = svg.clientWidth, H = svg.clientHeight;
     if (!W || !state.main) return;
+    const cv = cur();
     const narrow = W < 560;
     const ss = series();
     const endLabels = ss.length > 1 && !narrow;
@@ -325,7 +540,7 @@
 
     const xEven = new Map(tenors.map((t, i) => [t.months, i]));
     const x = state.scale === "time"
-      ? months => m.left + inset + (months / 360) * (pw - 2 * inset)
+      ? months => m.left + inset + (months / cv.timeMax) * (pw - 2 * inset)
       : months => m.left + inset + (tenors.length > 1 ? xEven.get(months) / (tenors.length - 1) : 0.5) * (pw - 2 * inset);
 
     const all = ss.flatMap(s => s.row.points.map(p => p.y));
@@ -345,10 +560,10 @@
     const base = m.top + ph;
     g += `<line class="axis-line" x1="${m.left}" x2="${m.left + pw}" y1="${base}" y2="${base}"/>`;
     if (state.scale === "time") {
-      for (let yr = 0; yr <= 30; yr += 5) {
-        const xx = x(yr * 12);
+      for (const tk of cv.timeTicks) {
+        const xx = x(tk.months);
         g += `<line class="axis-line" x1="${xx}" x2="${xx}" y1="${base}" y2="${base + 5}"/>`;
-        g += `<text class="tick-label" x="${xx}" y="${base + 20}" text-anchor="middle">${yr === 0 ? "0" : yr + "Y"}</text>`;
+        g += `<text class="tick-label" x="${xx}" y="${base + 20}" text-anchor="middle">${tk.label}</text>`;
       }
     } else {
       // when crowded, label only key maturities, skipping any that would touch the last label
@@ -357,7 +572,7 @@
       for (const t of tenors) {
         const xx = x(t.months);
         g += `<line class="axis-line" x1="${xx}" x2="${xx}" y1="${base}" y2="${base + 5}"/>`;
-        if (!crowded || (KEY_TENORS.has(t.months) && xx - lastLabel >= 32)) {
+        if (!crowded || ((!cv.keyTenors || cv.keyTenors.has(t.months)) && xx - lastLabel >= 32)) {
           g += `<text class="tick-label" x="${xx}" y="${base + 20}" text-anchor="middle">${t.short}</text>`;
           lastLabel = xx;
         }
@@ -365,9 +580,9 @@
     }
 
     // axis titles
-    const xTitle = state.scale === "time" ? "Years to maturity (drawn to scale)" : "Maturity (M = months, Y = years)";
+    const xTitle = state.scale === "time" ? cv.timeTitle : cv.evenTitle;
     g += `<text class="axis-title" x="${m.left + pw / 2}" y="${H - 8}" text-anchor="middle">${xTitle}</text>`;
-    g += `<text class="axis-title" transform="translate(14 ${m.top + ph / 2}) rotate(-90)" text-anchor="middle">Yield (percent)</text>`;
+    g += `<text class="axis-title" transform="translate(14 ${m.top + ph / 2}) rotate(-90)" text-anchor="middle">${cv.yTitle}</text>`;
 
     // curves: compare first so the selected date draws on top
     const order = ss.slice().reverse();
@@ -432,7 +647,7 @@
           dot.setAttribute("visibility", "hidden");
         }
       }
-      let html = `<div class="tooltip__title">${best.long} Treasury</div>`;
+      let html = `<div class="tooltip__title">${esc(best.title)}</div>`;
       for (const { s, p } of vals) {
         html += `<div class="tooltip__row"><span><i class="tooltip__key" style="background:var(--series-${s.key})"></i>${fmtShort(s.row.date)}</span><b>${p ? pct(p.y) : "not published"}</b></div>`;
       }
@@ -460,41 +675,24 @@
 
   function describe() {
     const m = state.main;
-    return `Treasury par yield curve on ${fmtLong(m.date)}: ` +
+    return `${cur().name} on ${fmtLong(m.date)}: ` +
       m.points.map(p => `${p.t.long} ${pct(p.y)}`).join(", ") + ".";
   }
 
-  const yieldAt = (row, months) => row && (row.points.find(p => p.t.months === months) || {}).y;
-
   function renderTiles() {
     const m = state.main, c = state.compare;
-    const tile = (label, months, spreadFrom) => {
-      const val = row => {
-        const a = yieldAt(row, months);
-        if (a === undefined) return undefined;
-        if (spreadFrom === undefined) return a;
-        const b = yieldAt(row, spreadFrom);
-        return b === undefined ? undefined : a - b;
-      };
-      const show = v => v === undefined ? "—" : spreadFrom === undefined ? pct(v) : bp(v);
-      const v = val(m);
-      const flag = spreadFrom !== undefined && v !== undefined && v < 0 ? `<span class="tile__flag">Inverted</span>` : "";
-      let note = spreadFrom === undefined ? "Yield" : "Spread, basis points";
-      if (c) {
-        const cv = val(c);
-        note = `${show(cv)} on ${fmtShort(c.date)}`;
-      }
-      return `<div class="tile"><div class="tile__label">${label}</div><div class="tile__value">${show(v)}${flag}</div><div class="tile__note">${note}</div></div>`;
-    };
-    el.tiles.innerHTML =
-      tile("10-year yield", 120) +
-      tile("10-year minus 2-year", 120, 24) +
-      tile("10-year minus 3-month", 120, 3);
+    el.tiles.innerHTML = cur().tiles.map(t => {
+      const show = v => (v === undefined || v === null ? "—" : t.show(v));
+      const v = t.get(m);
+      const flag = t.flag && v !== undefined && t.flag(v) ? `<span class="tile__flag">Inverted</span>` : "";
+      const note = c ? `${show(t.get(c))} on ${fmtShort(c.date)}` : t.note;
+      return `<div class="tile"><div class="tile__label">${t.label}</div><div class="tile__value">${show(v)}${flag}</div><div class="tile__note">${note}</div></div>`;
+    }).join("");
   }
 
   function renderTable() {
     const m = state.main, c = state.compare;
-    let html = `<thead><tr><th scope="col">Maturity</th><th scope="col">${fmtShort(m.date)}</th>`;
+    let html = `<thead><tr><th scope="col">${cur().rowHead}</th><th scope="col">${fmtShort(m.date)}</th>`;
     if (c) html += `<th scope="col">${fmtShort(c.date)}</th><th scope="col">Change</th>`;
     html += "</tr></thead><tbody>";
     for (const t of tenorUnion()) {
@@ -513,13 +711,12 @@
   }
 
   async function renderStatus() {
-    const latest = await latestDate();
+    const curve = state.curve;
+    const [first, latest] = await Promise.all([firstDate(), latestDate()]);
+    if (curve !== state.curve) return;
     const parts = [];
-    if (latest) parts.push(`Data runs from January 2, 1990 through ${fmtLong(latest)}.`);
-    const saved = state.snapshotFetchedAt
-      ? ` on ${new Date(state.snapshotFetchedAt).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}`
-      : "";
-    parts.push(`Last copied from treasury.gov${saved}; updated each weekday evening after Treasury posts the day's rates.`);
+    if (first && latest) parts.push(`Data runs from ${fmtLong(first)} through ${fmtLong(latest)}.`);
+    parts.push(cur().status());
     el.status.textContent = parts.join(" ");
   }
 
@@ -547,7 +744,7 @@
     state.compareKey = el.compare.value;
     const token = ++state.token;
     await updateCompare(token);
-    if (token !== state.token) return;
+    if (token !== state.token || !state.main) return;
     render();
     writeHash();
   });
@@ -557,6 +754,12 @@
     renderChart();
     writeHash();
   }));
+  document.querySelectorAll("[data-curve]").forEach(b => b.addEventListener("click", () => {
+    if (b.dataset.curve === state.curve) return;
+    // keep the reader's date: the new curve shows its latest day on or before it
+    const date = state.main && !state.followLatest ? state.main.date : null;
+    setCurve(b.dataset.curve, { date });
+  }));
   document.addEventListener("keydown", ev => {
     if (ev.target.closest("select, input, textarea") || ev.altKey || ev.ctrlKey || ev.metaKey) return;
     if (ev.key === "ArrowLeft") { ev.preventDefault(); step(-1); }
@@ -564,26 +767,13 @@
   });
   new ResizeObserver(() => renderChart()).observe(el.chart);
 
-  async function init() {
-    try {
-      const man = JSON.parse(await fetchText("./data/treasury/manifest.json"));
-      state.snapshotFetchedAt = man.fetched_at;
-      if (man.years && man.years.length) state.latestYear = Math.max(...man.years);
-    } catch { /* fall back to the calendar year */ }
-    fillYearSelect();
-
+  function init() {
     const h = readHash();
     state.compareKey = h.compare;
     state.scale = h.scale;
     el.compare.value = h.compare;
     document.querySelectorAll("[data-scale]").forEach(o => o.setAttribute("aria-checked", String(o.dataset.scale === h.scale)));
-
-    if (h.date) await selectDate(h.date);
-    else {
-      const d = await latestDate();
-      if (d) await selectDate(d, { follow: true });
-      else el.sub.textContent = "Could not load Treasury data. Try again later.";
-    }
+    setCurve(h.curve, { date: h.date });
   }
 
   init();

@@ -118,11 +118,25 @@ a:hover { text-decoration-thickness: 2px; }
   padding-left: 13px; border-left: 1px solid rgba(249, 247, 245, .35);
 }
 .masthead :focus-visible { outline-color: var(--warm-white); }
+
+/* Treasury | SOFR switch: Warm White on brand Blue, inverted when chosen */
+.curve-switch { display: flex; margin-left: auto; }
+.curve-switch button {
+  font: 700 11px/1 var(--font-sub); letter-spacing: .04em; cursor: pointer;
+  height: 26px; padding: 0 12px; color: var(--warm-white); background: transparent;
+  border: 1px solid rgba(249, 247, 245, .55); border-radius: 0;
+}
+.curve-switch button:first-child { border-radius: 6px 0 0 6px; }
+.curve-switch button:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
+.curve-switch button:hover:not([aria-checked="true"]) { background: rgba(249, 247, 245, .12); }
+.curve-switch button[aria-checked="true"] { background: var(--warm-white); border-color: var(--warm-white); color: var(--blue); }
 @media (max-width: 560px) {
   .masthead__bar { padding: 8px 16px; gap: 9px; }
   .logo__lockup { height: 21px; }
   .masthead__site { font-size: 9px; padding-left: 9px; }
+  .curve-switch button { height: 24px; padding: 0 9px; font-size: 10px; }
 }
+@media (max-width: 380px) { .masthead__site { display: none; } }
 
 /* ---------- title ---------- */
 .hero { padding: 25px 0 6px; }
@@ -132,7 +146,7 @@ a:hover { text-decoration-thickness: 2px; }
   margin: 0 0 10px;
 }
 .hero__display em { font-style: normal; color: var(--accent-legible); }
-.hero__lede { max-width: 450px; margin: 0; font-size: 13px; color: var(--ink-muted); }
+.hero__lede { max-width: 520px; margin: 0; font-size: 13px; color: var(--ink-muted); }
 
 /* ---------- controls: one row above the chart ---------- */
 .controls {

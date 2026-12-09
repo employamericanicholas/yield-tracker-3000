@@ -1,8 +1,11 @@
 name: Refresh Treasury data
 
 # Re-downloads the current year's Daily Treasury Par Yield Curve Rates CSV and
-# commits it if anything changed. Treasury posts each day's curve in the late
-# afternoon ET, so this runs after 6pm ET on weekdays. No secrets needed.
+# the New York Fed's SOFR and SOFR Averages, and commits whatever changed.
+# Treasury posts each day's curve in the late afternoon ET and the New York Fed
+# posts SOFR at 8am ET, so this runs after 6pm ET on weekdays. No secrets needed.
+# Each download is allowed to fail without blocking the other; the run is then
+# marked failed at the end.
 
 on:
   schedule:
@@ -23,16 +26,29 @@ jobs:
           python-version: "3.12"
 
       - name: Download the latest year from treasury.gov
+        id: treasury
+        continue-on-error: true
         run: python scripts/fetch_treasury.py --recent
+
+      - name: Download SOFR from the New York Fed
+        id: sofr
+        continue-on-error: true
+        run: python scripts/fetch_sofr.py
 
       - name: Commit if the data changed
         run: |
-          git add data/treasury/*.csv
+          git add data/treasury/*.csv data/sofr/sofr*.json
           if git diff --cached --quiet; then
-            echo "no new Treasury data"; exit 0
+            echo "no new data"; exit 0
           fi
-          git add data/treasury/manifest.json
+          git add data/*/manifest.json
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git commit -m "data: refresh Treasury yield curve rates"
+          git commit -m "data: refresh Treasury and SOFR rates"
           git push
+
+      - name: Fail if a download failed
+        if: steps.treasury.outcome == 'failure' || steps.sofr.outcome == 'failure'
+        run: |
+          echo "treasury: ${{ steps.treasury.outcome }}, sofr: ${{ steps.sofr.outcome }}"
+          exit 1
