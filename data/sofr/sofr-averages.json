@@ -1690,5 +1690,6 @@
 {"effectiveDate":"2026-12-04","type":"SOFRAI","average30day":3.93536,"average90day":3.88915,"average180day":3.78526,"index":1.26979852,"revisionIndicator":""},
 {"effectiveDate":"2026-12-07","type":"SOFRAI","average30day":3.93468,"average90day":3.8979,"average180day":3.79018,"index":1.27021227,"revisionIndicator":""},
 {"effectiveDate":"2026-12-08","type":"SOFRAI","average30day":3.93536,"average90day":3.90093,"average180day":3.79199,"index":1.27035023,"revisionIndicator":""},
-{"effectiveDate":"2026-12-09","type":"SOFRAI","average30day":3.93603,"average90day":3.90396,"average180day":3.79375,"index":1.2704882,"revisionIndicator":""}
+{"effectiveDate":"2026-12-09","type":"SOFRAI","average30day":3.93603,"average90day":3.90396,"average180day":3.79375,"index":1.2704882,"revisionIndicator":""},
+{"effectiveDate":"2026-12-10","type":"SOFRAI","average30day":3.93703,"average90day":3.90721,"average180day":3.79522,"index":1.27062619,"revisionIndicator":""}
 ]
