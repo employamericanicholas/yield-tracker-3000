@@ -2168,5 +2168,6 @@
 {"effectiveDate":"2026-12-04","type":"SOFR","percentRate":3.91,"percentPercentile1":3.87,"percentPercentile25":3.88,"percentPercentile75":3.95,"percentPercentile99":3.98,"volumeInBillions":3243,"revisionIndicator":""},
 {"effectiveDate":"2026-12-07","type":"SOFR","percentRate":3.91,"percentPercentile1":3.86,"percentPercentile25":3.89,"percentPercentile75":3.96,"percentPercentile99":3.99,"volumeInBillions":3204,"revisionIndicator":""},
 {"effectiveDate":"2026-12-08","type":"SOFR","percentRate":3.91,"percentPercentile1":3.86,"percentPercentile25":3.89,"percentPercentile75":3.96,"percentPercentile99":3.99,"volumeInBillions":3221,"revisionIndicator":""},
-{"effectiveDate":"2026-12-09","type":"SOFR","percentRate":3.91,"percentPercentile1":3.85,"percentPercentile25":3.89,"percentPercentile75":3.96,"percentPercentile99":3.99,"volumeInBillions":3255,"revisionIndicator":""}
+{"effectiveDate":"2026-12-09","type":"SOFR","percentRate":3.91,"percentPercentile1":3.85,"percentPercentile25":3.89,"percentPercentile75":3.96,"percentPercentile99":3.99,"volumeInBillions":3255,"revisionIndicator":""},
+{"effectiveDate":"2026-12-10","type":"SOFR","percentRate":4.15,"percentPercentile1":3.95,"percentPercentile25":4.13,"percentPercentile75":4.21,"percentPercentile99":4.23,"volumeInBillions":3303,"revisionIndicator":""}
 ]
